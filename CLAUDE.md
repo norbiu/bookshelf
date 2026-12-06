@@ -1,0 +1,87 @@
+# Claude Code Instructions — Family Book Library
+
+## Project
+
+Build a private, mobile-first family book library application.
+
+The application is intended for a household to catalogue books, track ownership and borrowing, import book lists, scan ISBN barcodes, and discover books suitable for their child.
+
+Before writing code:
+1. Read all files in `docs/`.
+2. Understand the data model and business rules.
+3. Identify ambiguities and report them rather than inventing behavior.
+4. Propose a short implementation plan for the current milestone.
+
+## Technology
+
+- Frontend: React, TypeScript, Vite.
+- Backend: Python, FastAPI.
+- Database: PostgreSQL.
+- ORM: SQLAlchemy 2.
+- Migrations: Alembic.
+- Validation: Pydantic.
+- Frontend data fetching: TanStack Query.
+- Routing: React Router.
+- Barcode scanning: `@zxing/browser`, with native BarcodeDetector where supported.
+- Deployment: Docker Compose.
+
+Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a message broker without a demonstrated need.
+
+## Product decisions
+
+- One shared household account.
+- All interface text must be in Romanian.
+- Design must be simple, warm, approachable, and book-focused.
+- Mobile usability is a first-class requirement.
+- The application must work without AI.
+- A book's catalogue existence does not imply ownership, reading, borrowing, or wishlist status.
+- Ownership is a boolean, not a physical-copy inventory.
+- Reading status is a boolean, not a reading-session history.
+- Borrowing is tracked through loan records.
+- Missing age recommendations must never block imports.
+- Publisher age recommendations and family overrides must remain separate.
+- Bulk editing must preserve publisher metadata.
+- Import must never silently mark books as owned, read, borrowed, or wanted.
+- Uncertain duplicate matches require user confirmation.
+- AI must not invent book metadata or age recommendations.
+
+## Engineering rules
+
+- Keep business rules in the backend.
+- Use database migrations for all schema changes.
+- Add automated tests alongside implementation.
+- Validate all inputs server-side.
+- Use typed frontend API contracts.
+- Handle loading, empty, error, and success states.
+- Use pagination for catalogue endpoints.
+- Avoid unnecessary dependencies.
+- Keep secrets out of source control.
+- Preserve uploaded import documents and their provenance.
+- Document configuration through `.env.example`.
+- Keep Docker data in persistent volumes.
+- Use Romanian UI labels, validation messages, and user-facing errors.
+
+## Implementation process
+
+Implement one milestone at a time:
+
+1. Foundation and catalogue.
+2. Household book management.
+3. Import system.
+4. Mobile ISBN scanner.
+5. Library integration investigation.
+6. Polish and optional AI.
+
+At the end of each milestone:
+- Run backend tests.
+- Run frontend tests.
+- Run lint and type checks.
+- Verify Docker Compose startup.
+- Report completed functionality and known limitations.
+- Update documentation.
+
+Do not claim a feature is complete merely because its UI exists. Verify its backend behavior and persistence.
+
+## Initial task
+
+Start by proposing the repository structure and Milestone 1 implementation plan. Do not generate the entire application in one pass.
