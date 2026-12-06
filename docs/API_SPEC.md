@@ -21,7 +21,7 @@ One shared household account. It is created with a backend CLI command; there is
 - Name configurable; default `bookshelf_session`.
 - Attributes: `HttpOnly`, `Secure` (configurable off only for local development), `SameSite=Lax`, `Path=/`.
 - Value: a cryptographically random token (at least 256 bits). The server stores only its SHA-256 hash.
-- Expiry: sessions have an absolute lifetime set by `SESSION_TTL_HOURS`. Expired sessions are rejected with 401.
+- Expiry: fixed lifetime from login, `SESSION_TTL_DAYS` (default 30). The cookie `Max-Age` matches. Activity does not extend a session; there is no inactivity timeout. Expired sessions are rejected with 401.
 
 ### POST `/auth/login`
 
@@ -34,7 +34,7 @@ On success:
 
 On failure: 401 with a generic Romanian error that does not reveal whether the username exists.
 
-Rate limiting: database-backed (see technical spec). When the limit is exceeded, returns 429 with a `Retry-After` header and a Romanian error. Rate-limited attempts do not check the password.
+Rate limiting: database-backed, rolling window (see technical spec). Defaults: 5 failed attempts per IP address and 20 per username within 15 minutes. When a limit is exceeded, returns 429 with error code `rate_limited`, a `Retry-After` header (seconds until the limit is no longer exceeded), and a Romanian error. Throttled requests do not check the password and are not counted as failures. Throttling is temporary; there is no permanent account lockout.
 
 The login endpoint does not require a CSRF token.
 
@@ -72,24 +72,24 @@ Every book response includes, in addition to stored fields:
 
 `authors` is an ordered list. Each item is exactly one of:
 - `{ "id": UUID }` — link an existing author.
-- `{ "name": string }` — match by name as defined in the data model.
-- `{ "name": string, "create_new": true }` — create a new author even if the normalized name collides.
+- `{ "name": string }` — resolve by name as defined in the data model: reuse exactly one identical name; otherwise collision or new author.
+- `{ "name": string, "create_new": true }` — always create a separate author record, even if an author with the same or a similar name exists. Used for two different authors who share a name.
 
-If a `{ "name" }` item collides with an existing author (same normalized name, different display name), the request is rejected with 409, error code `author_name_collision`, and details listing the submitted name and the candidate authors `{ id, name }`. Nothing is saved. The client resends with an `id` or `create_new: true`.
+If a `{ "name" }` item has a collision (an existing author with the same normalized name but a different display name, or several matching authors), the request is rejected with 409, error code `author_name_collision`, and details listing the submitted name and the candidate authors `{ id, name }`, with the proposed default first. Nothing is saved. The client resends with an `id` or `create_new: true`.
 
 In PATCH, sending `authors` replaces the book's author list; omitting it leaves authors unchanged.
 
 ### Validation
 
 - `title` must be non-empty after trimming.
-- `isbn13` input accepts ISBN-10 or ISBN-13, with or without hyphens and spaces; it is validated and stored as ISBN-13. A duplicate ISBN returns 409.
+- The ISBN field (`isbn`) accepts ISBN-10 or ISBN-13, with or without hyphens and spaces. It is validated (checksum, `978`/`979` prefix for ISBN-13) and stored as ISBN-13 in `isbn13`, as defined in the data model. An invalid ISBN returns 422 with error code `invalid_isbn`. A duplicate ISBN returns 409 with error code `duplicate_isbn` and the existing book's id. Responses return `isbn13`.
 - Age values must be integers in 0–1200. Within each pair, minimum must not exceed maximum when both are present.
 - `language` must be a valid ISO 639-1 code, or null.
 
 ### GET `/books`
 
 Query parameters:
-- `search` — normalized as defined in the data model (diacritics ignored; ș/ş and ț/ţ variants treated alike) and matched against title, subtitle, and author names. Also matches ISBN.
+- `search` — if the term has ISBN shape (data model section 10), it is validated, normalized to ISBN-13 and matched exactly against `isbn13`; an invalid ISBN returns 422 `invalid_isbn`. Otherwise it is normalized as defined in the data model (diacritics ignored; ș/ş and ț/ţ variants treated alike) and matched against title, subtitle, and author names.
 - `author` — author id.
 - `language` — ISO 639-1 code.
 - `age_min_months`, `age_max_months` — optional, independently. Either may be omitted to make the filter open-ended. Matching uses overlap semantics with open-ended book ranges, as defined in the data model. If both are supplied and minimum exceeds maximum, returns 422. Books with a missing age range are excluded when either parameter is present.
@@ -101,7 +101,7 @@ Query parameters:
 - `discovery` — `true` returns the effective discovery list.
 - `page`
 - `page_size`
-- `sort`
+- `sort` — one of `title`, `-title`, `created_at`, `-created_at`, `author`, `-author` (a leading `-` means descending). Default `title`. Tie-breakers are defined in the data model so the order is total and pagination is stable. Any other value returns 422.
 
 The response is paginated: `{ "items": [...], "page": int, "page_size": int, "total": int }`.
 
@@ -109,10 +109,15 @@ The response is paginated: `{ "items": [...], "page": int, "page_size": int, "to
 
 Query parameter: `confirm_delete_history` — optional boolean.
 
-- If the book has no loan records, it is deleted. Returns 204.
-- If the book has any loan records (active or returned) and `confirm_delete_history` is not exactly `true`, returns 409 with error code `book_has_loan_history` and the loan count. Nothing is deleted.
-- If the book has loan records and `confirm_delete_history=true`, the book, its loan records, and its author links are deleted in one transaction. Returns 204.
-- A value other than `true` or `false` returns 422.
+Checks are applied in this order:
+
+1. A value other than `true` or `false` returns 422.
+2. If the book has an active loan (`returned_at IS NULL`), returns 409 with error code `book_has_active_loan`, regardless of `confirm_delete_history`. Nothing is deleted. The loan must be returned first.
+3. If the book has returned loans and `confirm_delete_history` is not `true`, returns 409 with error code `book_has_loan_history` and the loan count. Nothing is deleted.
+4. If the book has returned loans and `confirm_delete_history=true`, the book, its loan records, and its author links are deleted in one transaction. Returns 204.
+5. If the book has no loan records, it is deleted. Returns 204.
+
+The active-loan check and the deletion run in the same transaction, so a loan created concurrently cannot be lost.
 
 The backend makes this decision; the frontend's confirmation dialog alone is not sufficient.
 
@@ -149,6 +154,8 @@ POST `/books/scan`
 
 Accept scanned ISBN and return matching catalogue record or metadata candidates.
 
+Both endpoints accept ISBN-10 or ISBN-13, hyphenated or not, and normalize to ISBN-13 before matching the catalogue or querying providers. An invalid ISBN returns 422 `invalid_isbn`.
+
 ## Discovery
 
 GET `/discovery`
@@ -169,7 +176,10 @@ Return:
 
 Support marking a loan returned.
 
-Creating a loan for a book that already has an active loan returns 409.
+Validation:
+- Creating a loan for a book that already has an active loan returns 409 `book_already_borrowed`. The database partial unique index is the final guard against concurrent requests; a violation is mapped to the same error.
+- `due_date` or `returned_at` earlier than `borrowed_at` returns 422 `invalid_loan_dates`. Same-day values are allowed. The same check applies when `borrowed_at` is changed on an existing loan.
+- Setting, changing, or clearing `returned_at` on a loan that is already returned returns 409 `loan_already_returned`.
 
 These endpoints belong to Milestone 2. In Milestone 1, loans exist in the database and drive the `currently_borrowed`, `ever_borrowed`, and `discovery` filters only.
 
@@ -189,9 +199,12 @@ The review endpoint must expose:
 - matched catalogue record
 - match confidence/type
 - review status
-- review flags, including `author_collision` with the candidate authors
+- review flags, including `author_collision` with the candidate authors and `invalid_isbn` with the original extracted value
+- the current author resolution for each extracted author (reused author or new)
 
-Confirmation accepts selected entries and explicit user choices. For an entry flagged `author_collision`, the choice must name an existing author id or explicitly create a new author.
+`PATCH /imports/{id}/entries` lets the user change an entry's author resolution (pick a different existing author, or `create_new`) and correct its ISBN. A corrected ISBN is validated like any other.
+
+Confirmation accepts selected entries and explicit user choices. For an entry flagged `author_collision`, the choice must name an existing author id or explicitly create a new author. For an entry flagged `invalid_isbn`, the user either supplies a valid ISBN or confirms the entry without one. Invalid ISBNs are never stored.
 
 Missing age recommendations must not prevent confirmation.
 
@@ -217,7 +230,7 @@ All errors use one schema:
 { "error": { "code": "string", "message": "string", "details": {} } }
 ```
 
-- `code` is a stable English identifier for the frontend (for example `author_name_collision`, `book_has_loan_history`, `rate_limited`).
+- `code` is a stable English identifier for the frontend (for example `author_name_collision`, `book_has_active_loan`, `book_has_loan_history`, `invalid_isbn`, `duplicate_isbn`, `invalid_loan_dates`, `loan_already_returned`, `book_already_borrowed`, `rate_limited`).
 - `message` is a Romanian, user-facing text.
 - `details` is optional and specific to the code (for example field validation errors or collision candidates).
 

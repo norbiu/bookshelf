@@ -43,9 +43,11 @@ Each loan has:
 
 A book is currently borrowed when it has an active loan. A book can have at most one active loan.
 
+Due dates and return dates cannot be earlier than the borrowed date. A loan is returned only once; a returned loan cannot be returned again or reopened.
+
 Historical loans must remain accessible.
 
-Deleting a book that has loan history requires explicit confirmation that its loan history will also be deleted. Without that confirmation, the deletion is refused.
+A book that is currently borrowed cannot be deleted; it must be returned first. Deleting a book that has past loans requires explicit confirmation that its loan history will also be deleted. Without that confirmation, the deletion is refused.
 
 ### Age recommendations
 
@@ -109,7 +111,13 @@ Users can add books without an ISBN.
 
 Title is required. Other metadata is optional.
 
-Authors are kept as separate records, in the order they appear on the book, and always shown exactly as entered. When a typed author name looks the same as an existing one except for diacritics or letter case (for example "Ion Creanga" vs "Ion Creangă"), the user is asked whether it is the same person or a new author. Authors are never merged silently.
+An ISBN can be typed with or without hyphens, as ISBN-10 or ISBN-13. It is checked and stored as ISBN-13. An invalid ISBN is refused with a clear message.
+
+Authors are kept as separate records, in the order they appear on the book, and always shown exactly as entered.
+- A name identical to an existing author reuses that author.
+- When a typed name looks the same as an existing one except for diacritics or letter case (for example "Ion Creanga" vs "Ion Creangă"), the user is asked to choose; the existing author is suggested.
+- The user can always choose to create a separate author, for two different people with the same name. By default an identical name reuses the existing author, so the user must choose this deliberately.
+- Existing authors are never merged.
 
 ### Bulk import
 
@@ -134,7 +142,9 @@ Import must not automatically set ownership, reading, borrowing, or discovery st
 
 Missing age recommendations must not block confirmation.
 
-Extracted author names that look like an existing author but are written differently are flagged for review; the user chooses the existing author or confirms a new one.
+Extracted author names that look like an existing author but are written differently are flagged for review, with the existing author suggested; the user confirms it, picks another, or creates a new author. Every entry's author choice can be changed during review.
+
+Entries with an invalid ISBN are kept and flagged for review; the user corrects the ISBN or confirms the entry without one.
 
 Preserve source document and import batch provenance.
 
@@ -167,7 +177,7 @@ Allow clearing the family override (both family values are cleared together).
 
 ## 6. Catalogue filters
 
-- Search by title, author, or ISBN. Search ignores diacritics and letter case, and treats both written forms of ș and ț (comma below and cedilla) as the same letter: "Povesti" finds "Povești".
+- Search by title, author, or ISBN. Search ignores diacritics and letter case, and treats both written forms of ș and ț (comma below and cedilla) as the same letter: "Povesti" finds "Povești". An ISBN can be searched in any format (ISBN-10 or ISBN-13, with or without hyphens).
 - Age range (overlap, as described above).
 - Missing age range.
 - Owned / not owned.
@@ -177,6 +187,8 @@ Allow clearing the family override (both family values are cleared together).
 - Discovery eligible.
 - Language (shown with Romanian names, for example "Română", "Engleză").
 - Author.
+
+The catalogue can be sorted by title, date added, or author, ascending or descending. The default is title A–Z. The order is stable, so books do not jump between pages.
 
 ## 7. Dashboard
 

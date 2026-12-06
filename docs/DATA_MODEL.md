@@ -71,12 +71,20 @@ Primary key: (`book_id`, `author_id`). Unique: (`book_id`, `position`).
 ### Author matching
 
 - `name` is always displayed as originally entered; it is never rewritten to the normalized form.
-- `normalized_name` is used only for matching and search. It is not unique, because two distinct authors may share a normalized name once the user has confirmed they are different.
-- **Exact match**: an incoming name identical to an existing author's `name` reuses that author.
-- **Collision**: an incoming name whose normalized form equals an existing author's `normalized_name` but whose display name differs (for example "Ion Creangă" vs "Ion Creanga") is a collision. Collisions are never merged silently:
-  - Manual entry: the API rejects the request and returns the candidate authors; the client must resend with an explicit existing author id or an explicit instruction to create a new author (see API spec).
-  - Import: the entry is flagged for review (see section 5).
-- No match: a new author record is created.
+- `normalized_name` is used only for matching and search. Neither `name` nor `normalized_name` is unique: two different real authors may share the same name, and each can have its own record.
+- Existing author records are never merged, automatically or otherwise. There is no author-merge operation in the initial release.
+
+Resolving an incoming author name (manual entry or import):
+
+| Situation | Default | Manual entry | Import |
+|---|---|---|---|
+| Exactly one existing author has an identical `name` | Reuse that author | Reused automatically | Reused; shown in review and changeable |
+| An existing author has the same `normalized_name` but a different `name` (for example "Ion Creanga" vs "Ion Creangă"), or several existing authors match | Existing author proposed | Rejected until the user picks one (see API spec) | Entry flagged `author_collision`; existing author preselected; user must confirm |
+| No existing author matches | Create new author | Created automatically | Created on confirmation |
+
+In every case the user can explicitly choose to create a separate author record instead of reusing a match (`create_new`). This is how two different authors with the same name are kept apart.
+
+Known MVP limitation: when two different authors have identical names, the default is to reuse the existing record. The user must notice and choose "new author" explicitly.
 
 ## 3. Loans
 
@@ -97,7 +105,18 @@ A loan is active when `returned_at` is empty, and returned when `returned_at` is
 
 Keep historical loan records.
 
-At most one active loan per book, enforced by a partial unique index on `book_id` where `returned_at IS NULL`.
+Loan rules, enforced both in application validation and in the database:
+
+| Rule | Database enforcement |
+|---|---|
+| At most one active loan per book | Partial unique index on `book_id` where `returned_at IS NULL` |
+| `due_date`, when present, is not earlier than `borrowed_at` | Check constraint `due_date IS NULL OR due_date >= borrowed_at` |
+| `returned_at`, when present, is not earlier than `borrowed_at` | Check constraint `returned_at IS NULL OR returned_at >= borrowed_at` |
+| A loan can be returned only once | Application rule: once `returned_at` is set it cannot be changed or cleared |
+
+Same-day values are allowed (a book returned on the day it was borrowed).
+
+Changing `borrowed_at` on an existing loan is validated against its `due_date` and `returned_at` under the same rules.
 
 The loans table and loan-derived filters (currently borrowed, ever borrowed, discovery eligibility) are part of Milestone 1. Loan management screens are Milestone 2.
 
@@ -126,6 +145,7 @@ Fields:
 - match_type
 - status
 - review_flags, JSONB, default empty list
+- author_resolution, JSONB, nullable — per extracted author: an existing author id or `create_new`
 - extraction_metadata, JSONB
 
 Possible match types:
@@ -141,7 +161,10 @@ Possible statuses:
 - needs_review
 
 Possible review flags:
-- `author_collision`: an extracted author name collides with an existing author (see section 2). The flag records the extracted name and the candidate author ids. An entry with this flag has status `needs_review` until the user chooses an existing author or confirms a new one.
+- `author_collision`: an extracted author name collides with one or more existing authors (see section 2). The flag records the extracted name and the candidate author ids. An entry with this flag has status `needs_review` until the user confirms the preselected author, picks another, or chooses to create a new author.
+- `invalid_isbn`: the extracted ISBN failed validation. The original extracted value is kept in `extracted_isbn` for reference. The entry has status `needs_review`; the user may correct the ISBN or confirm the entry without one. Invalid entries are never discarded silently.
+
+Each entry's author resolution (reuse a specific author or create a new one) is stored with the entry so that the review screen can show and change it before confirmation.
 
 ## 6. Discovery rules
 
@@ -223,11 +246,48 @@ Derived columns:
 - `books.search_text` = `normalize_text(title + " " + subtitle)`.
 - `authors.normalized_name` = `normalize_text(name)`.
 
-Search queries are normalized with the same function and matched as substrings against `books.search_text` and the normalized names of the book's authors. ISBN search matches against `isbn13`.
+Search queries are normalized with the same function and matched as substrings against `books.search_text` and the normalized names of the book's authors. ISBN search is described in section 10.
 
 Because normalization happens in the backend, the database needs no `unaccent` extension, and search and author matching always agree.
 
-## 10. Authentication
+## 10. ISBN handling
+
+One backend function validates and normalizes ISBNs for every workflow: search, metadata lookup, scanning, book creation, book editing, and import.
+
+Accepted input:
+- ISBN-10 or ISBN-13.
+- With or without hyphens and spaces.
+- ISBN-10 check digit `X` in either case.
+
+Processing:
+1. Remove hyphens and spaces.
+2. Validate length and characters (10 characters: 9 digits plus a digit or `X`; 13 characters: digits only).
+3. Validate the checksum (ISBN-10 mod 11; ISBN-13 mod 10).
+4. ISBN-13 must start with `978` or `979`.
+5. Convert valid ISBN-10 to ISBN-13 (`978` prefix, recalculated check digit).
+
+Invalid ISBNs are rejected with a clear Romanian validation error, except in import, where the entry is kept and flagged `invalid_isbn` (section 5).
+
+Only normalized ISBN-13 values are stored and compared.
+
+**ISBN in catalogue search**: if the search term, after removing hyphens and spaces, has ISBN shape (10 characters: 9 digits plus a digit or `X`; or 13 digits), it is treated as an ISBN: a valid one is normalized and matched exactly against `isbn13`; an invalid one is rejected with a validation error. Any other term is a text search.
+
+## 11. Sorting
+
+The catalogue supports these sort keys, each ascending or descending:
+
+| Sort | Primary key | Tie-breakers (always ascending) |
+|---|---|---|
+| Title | `search_text` (normalized title + subtitle) | `id` |
+| Date added | `created_at` | `id` |
+| Author | `normalized_name` of the book's first author (`position = 0`) | `search_text`, then `id` |
+
+- Books without authors sort after all books with authors, in both directions.
+- `id` as the final tie-breaker guarantees a total, deterministic order, so pagination is stable.
+- Title and author sorting use normalized text, so diacritics do not affect order (ă sorts as a).
+- Default sort: title ascending.
+
+## 12. Authentication
 
 ### Household user
 
@@ -255,6 +315,7 @@ There is exactly one household user in normal operation. It is created with a ba
 | revoked_at | TIMESTAMPTZ, nullable |
 
 - The session token is at least 256 bits from a cryptographically secure random source. Only its hash is stored; the raw token exists only in the cookie.
+- `expires_at` is set at login to `created_at` plus a fixed lifetime (default 30 days, configurable). It is never extended by activity; there is no inactivity timeout.
 - A session is valid when `revoked_at` is empty and `expires_at` is in the future.
 - Logout sets `revoked_at`.
 - On login, a new session is always created (rotation). If the request carried a previous session token, that session is revoked.
@@ -270,18 +331,21 @@ There is exactly one household user in normal operation. It is created with a ba
 | succeeded | BOOLEAN, required |
 | attempted_at | TIMESTAMPTZ, required, indexed |
 
-Used for database-backed login rate limiting (see technical spec). Old rows may be deleted by periodic cleanup.
+Used for database-backed login rate limiting over a rolling window (see technical spec). Only real password checks are recorded; requests refused by throttling are not recorded as failures, so throttling ends once older failures leave the window. Rows older than the window may be deleted by periodic cleanup.
 
-## 11. Important constraints
+## 13. Important constraints
 
 - Title cannot be empty.
-- ISBN-13 must be normalized and validated.
+- ISBN-13 must be normalized and validated (section 10).
 - Age values must be within 0–1200 months.
 - Within each age pair, minimum must not exceed maximum when both are present.
 - `language`, when present, must be a valid ISO 639-1 code.
 - At most one active loan per book.
+- Loan due and return dates must not be earlier than the borrowed date; a loan can be returned only once (section 3).
 - Import entries must belong to an import batch.
-- Deleting a book that has any loan records (active or returned) is rejected unless the request explicitly confirms deletion of the loan history (see API spec). A confirmed deletion removes the book and its loan records in one transaction.
+- A book with an active loan cannot be deleted, even with confirmation. The loan must be returned first.
+- A book with only returned loans can be deleted only when the request explicitly confirms deletion of the loan history (see API spec). A confirmed deletion removes the book and its loan records in one transaction.
+- Author records are never merged.
 - Bulk edits must be transactional.
 - All timestamps use timezone-aware storage (`TIMESTAMPTZ`).
 - Loan dates (`borrowed_at`, `due_date`, `returned_at`) are date-only (`DATE`).

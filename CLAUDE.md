@@ -50,9 +50,13 @@ Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a 
 - AI must not invent book metadata or age recommendations.
 - The family age range is used as a whole when any part of it is set; family and publisher values are never mixed. Open-ended ranges are allowed. A range is missing only when both effective bounds are empty.
 - Age filtering uses overlap semantics with inclusive bounds and open-ended ranges.
-- Author names are displayed exactly as entered. Normalized names are for matching only; collisions are confirmed by the user, never merged silently.
+- Author names are displayed exactly as entered. Normalized names are for matching only. Identical names reuse the existing author by default; near-matches are confirmed by the user; the user can always create a separate author. Existing authors are never merged.
 - Search ignores diacritics and treats comma-below and cedilla forms of ș and ț as identical, using one backend normalization function.
-- Deleting a book with loan history is rejected unless `confirm_delete_history=true` is supplied; the backend enforces this.
+- ISBNs are accepted as ISBN-10 or ISBN-13, hyphenated or not, in every workflow; they are checksum-validated and normalized to ISBN-13 before matching or storage.
+- A book with an active loan cannot be deleted. A book with past loans is deleted only with `confirm_delete_history=true`; the backend enforces this.
+- Loan due and return dates cannot precede the borrowed date; a loan is returned once; one active loan per book, enforced in the database.
+- Sessions last a fixed 30 days from login. Login throttling is temporary (5 failures per IP, 20 per username, rolling 15 minutes, configurable).
+- Catalogue sorting by title, date added, or author, with deterministic tie-breakers for stable pagination.
 - The household account is created with a CLI command; there is no registration.
 
 ## Engineering rules

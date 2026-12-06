@@ -131,11 +131,11 @@ If no reliable recommendation is available, leave the values empty.
 
 ## 6. ISBN handling
 
-Support ISBN-10 and ISBN-13.
+Support ISBN-10 and ISBN-13, hyphenated or not, in every workflow: search, lookup, scanning, creation, editing, and import.
 
-Normalize valid ISBNs to ISBN-13 for matching and storage.
+Normalize valid ISBNs to ISBN-13 for matching and storage, using one backend function (rules in the data model, section 10).
 
-Validate checksums.
+Validate checksums. Reject invalid ISBNs with a clear Romanian validation error; in imports, flag the entry `invalid_isbn` for review instead of discarding it.
 
 Check existing records before creating new books.
 
@@ -194,7 +194,7 @@ Sessions are stored in PostgreSQL (see data model). No Redis.
 - Session tokens are generated with a cryptographically secure random source (Python `secrets`), at least 256 bits.
 - Only the SHA-256 hash of the token is stored. The raw token exists only in the cookie.
 - A new session is created on every successful login (rotation). A previous session presented with the login request is revoked.
-- Sessions expire after `SESSION_TTL_HOURS` (absolute lifetime from creation). Expired sessions are rejected.
+- Sessions expire after `SESSION_TTL_DAYS` (default 30), a fixed lifetime from login. Activity never extends a session; there is no inactivity timeout. Expired sessions are rejected.
 - Logout revokes the session in the database, so a replayed cookie is rejected.
 - Expired and revoked sessions are removed by periodic cleanup.
 
@@ -206,15 +206,32 @@ Each session has its own random CSRF token. Only its hash is stored. The token i
 
 Rate limiting is database-backed, using the login attempts table. No Redis or in-memory counters, so limits survive restarts.
 
-- Per client IP: at most `LOGIN_MAX_FAILURES_PER_IP` failed attempts within `LOGIN_WINDOW_MINUTES`.
-- Per username: at most `LOGIN_MAX_FAILURES_PER_USERNAME` failed attempts within `LOGIN_WINDOW_MINUTES`, to slow attempts spread across addresses.
-- When a limit is exceeded, return 429 with `Retry-After` and do not verify the password.
+Limits are counted over a rolling window and are configurable:
+
+| Setting | Default |
+|---|---|
+| `LOGIN_MAX_FAILURES_PER_IP` | 5 |
+| `LOGIN_MAX_FAILURES_PER_USERNAME` | 20 |
+| `LOGIN_WINDOW_MINUTES` | 15 |
+
+- Before checking a password, count failed attempts in the last `LOGIN_WINDOW_MINUTES` for the client IP and for the submitted username. If either count has reached its limit, the request is throttled.
+- Throttled requests return 429 with `Retry-After` (seconds until the oldest counted failure leaves the window), do not verify the password, and are not recorded as failures.
+- Throttling is temporary: it ends on its own once enough failures leave the window. There is no permanent account lockout and no manual unlock step.
+- The username limit applies to the submitted username, whether or not it exists, so responses do not reveal valid usernames.
 - The client IP is taken from `X-Forwarded-For` only when the request comes from a configured trusted proxy (`TRUSTED_PROXIES`); otherwise the direct peer address is used.
 - Old attempt rows are removed by periodic cleanup.
 
 ### Book deletion
 
-Deleting a book with any loan records is rejected unless the request explicitly supplies `confirm_delete_history=true`. The backend checks this; the frontend confirmation dialog is not a substitute.
+A book with an active loan can never be deleted; the request is rejected even with `confirm_delete_history=true`. A book with only returned loans is deleted only when the request explicitly supplies `confirm_delete_history=true`. The backend checks this; the frontend confirmation dialog is not a substitute.
+
+### Loan integrity
+
+Loan rules (one active loan per book, due and return dates not before the borrowed date, return only once) are validated in the loans service and backed by database constraints where practical: a partial unique index for the active loan and check constraints for dates. Database constraint violations are mapped to the same API errors as the application checks.
+
+### Sorting
+
+Catalogue sorting by title, date added, and author (ascending or descending) uses the deterministic tie-breakers defined in the data model, ending with `id`, so offset pagination is stable. Supporting indexes cover the sort keys.
 
 ## 10. Deployment
 
@@ -280,12 +297,14 @@ Backend:
 - API tests.
 - Database integration tests.
 - Import parsing tests.
-- ISBN normalization tests.
-- Text normalization and search tests: diacritics ignored (for example "Povesti" finds "Povești"); comma-below and cedilla forms of ș/Ș and ț/Ț match each other in both directions; author matching and collision detection.
+- ISBN normalization tests: ISBN-10 and ISBN-13, hyphenated and not, lowercase `x`, ISBN-10 to ISBN-13 conversion, invalid checksums, invalid prefixes; the same rules applied in search, creation, editing, and lookup.
+- Text normalization and search tests: diacritics ignored (for example "Povesti" finds "Povești"); comma-below and cedilla forms of ș/Ș and ț/Ț match each other in both directions; author matching, collision detection, and explicit creation of a separate author with an identical name.
+- Sorting tests: each sort key in both directions, books without authors, ties resolved deterministically, and stable pagination across pages.
+- Loan rule tests (database model in Milestone 1): duplicate active loan rejected by the database; due and return dates before the borrowed date rejected.
 - Effective age range tests: custom pair used as a unit, open-ended pairs, missing-age definition.
 - Age filter tests: overlap semantics, inclusive bounds, open-ended book ranges, open-ended filter ranges, exclusion of books with missing ranges.
-- Authentication tests: session rotation on login, expiry, logout invalidation, CSRF enforcement, database-backed rate limiting.
-- Book deletion tests: rejection with loan history, acceptance only with `confirm_delete_history=true`, invalid values rejected.
+- Authentication tests: session rotation on login, 30-day expiry not extended by activity, logout invalidation, CSRF enforcement, per-IP and per-username throttling, throttling ending after the rolling window.
+- Book deletion tests: rejection with an active loan even when confirmed, rejection with returned loans unless confirmed, acceptance with `confirm_delete_history=true`, invalid values rejected.
 
 Frontend:
 - Component tests.
