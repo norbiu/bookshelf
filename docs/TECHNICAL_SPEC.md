@@ -13,32 +13,37 @@ Components:
 
 The frontend communicates only with the backend.
 
+The frontend and API share one origin: an nginx container serves the built frontend and proxies `/api` to FastAPI. The household's existing reverse proxy forwards to nginx only.
+
 External metadata providers are accessed through backend adapters.
 
 ## 2. Repository structure
 
-Suggested structure:
+The backend is organized by domain. Each domain package owns its models, schemas, service logic, and router.
 
 ```text
 /
 ├── frontend/
 │   ├── src/
-│   │   ├── components/
-│   │   ├── features/
+│   │   ├── api/          typed API client and TanStack Query hooks
+│   │   ├── components/   shared UI components
+│   │   ├── features/     feature modules (auth, catalogue, books, …)
 │   │   ├── pages/
-│   │   ├── api/
 │   │   ├── hooks/
-│   │   └── i18n/
+│   │   └── i18n/         Romanian strings and language-code labels
+│   ├── nginx.conf
 │   └── package.json
 ├── backend/
 │   ├── app/
-│   │   ├── api/
-│   │   ├── models/
-│   │   ├── schemas/
-│   │   ├── services/
-│   │   ├── providers/
-│   │   ├── imports/
-│   │   └── core/
+│   │   ├── core/         config, database, security helpers, errors, pagination, text normalization
+│   │   ├── auth/         household user, sessions, CSRF, login rate limiting, CLI
+│   │   ├── catalogue/    books and authors
+│   │   ├── loans/
+│   │   ├── discovery/
+│   │   ├── metadata/     provider adapters (later milestone)
+│   │   ├── imports/      (later milestone)
+│   │   └── main.py
+│   │   # each domain: models.py, schemas.py, service.py, router.py
 │   ├── migrations/
 │   └── tests/
 ├── docs/
@@ -47,6 +52,8 @@ Suggested structure:
 ├── README.md
 └── CLAUDE.md
 ```
+
+Domain packages for later milestones are created when that milestone starts, not as empty placeholders.
 
 ## 3. Frontend
 
@@ -66,6 +73,12 @@ Use `@zxing/browser` as the reliable scanning implementation. Native BarcodeDete
 
 All interface text must be Romanian.
 
+Romanian strings live in a plain TypeScript dictionary under `src/i18n/`; no i18n library is required for a single language.
+
+Age inputs are entered as years and months and converted to months before sending to the API.
+
+Book covers are loaded from the external `cover_url`. When a cover is missing or fails to load, show a placeholder.
+
 ## 4. Backend
 
 Use FastAPI with:
@@ -74,17 +87,30 @@ Use FastAPI with:
 - Pydantic.
 - PostgreSQL.
 
-Organize code by domain rather than creating a large collection of generic utility modules.
+Organize code by domain rather than creating a large collection of generic utility modules or a layered `models/`, `schemas/`, `services/` split.
 
-Suggested domains:
+Domains:
 - Authentication.
-- Catalogue.
-- Authors.
+- Catalogue (books and authors).
 - Loans.
 - Discovery.
 - Metadata.
 - Imports.
 - Library integration.
+
+### Text normalization and search
+
+Search and author matching use one backend function, `normalize_text`, defined in the data model. It ignores diacritics and treats comma-below and cedilla variants of ș and ț as the same letter.
+
+Normalized values are stored in derived columns (`books.search_text`, `authors.normalized_name`) maintained by the backend. The database does not use the `unaccent` extension, so normalization rules are defined and tested in one place.
+
+### Age rules
+
+The effective age range, the missing-age definition, and the overlap filter with open-ended ranges are defined in the data model. They are implemented once in the backend; the frontend displays the values the API returns and does not recompute them.
+
+### Household account creation
+
+The household user is created or its password reset with a backend CLI command (for example `python -m app.auth.cli create-user`), run inside the API container. There is no registration endpoint or screen.
 
 ## 5. Metadata providers
 
@@ -129,7 +155,7 @@ Store original uploaded documents.
 
 Use a review interface for uncertain matches.
 
-Never silently merge ambiguous records.
+Never silently merge ambiguous records. This includes authors: an extracted author whose normalized name matches an existing author with a different display name is flagged `author_collision` for review.
 
 Do not overwrite existing metadata with missing or lower-quality extracted values.
 
@@ -161,15 +187,46 @@ Requirements:
 
 Do not expose database or upload storage directly to the internet.
 
+### Sessions
+
+Sessions are stored in PostgreSQL (see data model). No Redis.
+
+- Session tokens are generated with a cryptographically secure random source (Python `secrets`), at least 256 bits.
+- Only the SHA-256 hash of the token is stored. The raw token exists only in the cookie.
+- A new session is created on every successful login (rotation). A previous session presented with the login request is revoked.
+- Sessions expire after `SESSION_TTL_HOURS` (absolute lifetime from creation). Expired sessions are rejected.
+- Logout revokes the session in the database, so a replayed cookie is rejected.
+- Expired and revoked sessions are removed by periodic cleanup.
+
+### CSRF
+
+Each session has its own random CSRF token. Only its hash is stored. The token is returned by login and `/auth/me`, and must be sent in the `X-CSRF-Token` header on state-changing requests. Comparison is constant-time.
+
+### Login rate limiting
+
+Rate limiting is database-backed, using the login attempts table. No Redis or in-memory counters, so limits survive restarts.
+
+- Per client IP: at most `LOGIN_MAX_FAILURES_PER_IP` failed attempts within `LOGIN_WINDOW_MINUTES`.
+- Per username: at most `LOGIN_MAX_FAILURES_PER_USERNAME` failed attempts within `LOGIN_WINDOW_MINUTES`, to slow attempts spread across addresses.
+- When a limit is exceeded, return 429 with `Retry-After` and do not verify the password.
+- The client IP is taken from `X-Forwarded-For` only when the request comes from a configured trusted proxy (`TRUSTED_PROXIES`); otherwise the direct peer address is used.
+- Old attempt rows are removed by periodic cleanup.
+
+### Book deletion
+
+Deleting a book with any loan records is rejected unless the request explicitly supplies `confirm_delete_history=true`. The backend checks this; the frontend confirmation dialog is not a substitute.
+
 ## 10. Deployment
 
 Deploy using Docker Compose on the household server.
 
 Services:
-- Frontend.
+- Frontend: nginx serving the built frontend and proxying `/api` to FastAPI.
 - FastAPI.
 - PostgreSQL.
 - Optional worker.
+
+Only the nginx service publishes a port. FastAPI and PostgreSQL are reachable only on the internal Compose network.
 
 Use persistent volumes for database and uploaded files.
 
@@ -178,10 +235,11 @@ Provide:
 - Health checks.
 - Restart policies.
 - Database migration command.
+- Household user creation command.
 - Backup instructions.
 - Restore instructions.
 
-Use the existing reverse proxy and HTTPS setup.
+Use the existing reverse proxy and HTTPS setup. The existing reverse proxy forwards to the nginx service, and must be listed in `TRUSTED_PROXIES` (together with the nginx container) for correct client IPs in rate limiting.
 
 ## 11. Optional AI
 
@@ -223,6 +281,11 @@ Backend:
 - Database integration tests.
 - Import parsing tests.
 - ISBN normalization tests.
+- Text normalization and search tests: diacritics ignored (for example "Povesti" finds "Povești"); comma-below and cedilla forms of ș/Ș and ț/Ț match each other in both directions; author matching and collision detection.
+- Effective age range tests: custom pair used as a unit, open-ended pairs, missing-age definition.
+- Age filter tests: overlap semantics, inclusive bounds, open-ended book ranges, open-ended filter ranges, exclusion of books with missing ranges.
+- Authentication tests: session rotation on login, expiry, logout invalidation, CSRF enforcement, database-backed rate limiting.
+- Book deletion tests: rejection with loan history, acceptance only with `confirm_delete_history=true`, invalid values rejected.
 
 Frontend:
 - Component tests.

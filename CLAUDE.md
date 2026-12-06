@@ -27,6 +27,10 @@ Before writing code:
 
 Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a message broker without a demonstrated need.
 
+- Organize the backend by domain (`app/<domain>/{models,schemas,service,router}.py`), not by layer.
+- Sessions and login rate limiting are stored in PostgreSQL.
+- nginx serves the frontend and proxies `/api`, so the app runs on a single origin.
+
 ## Product decisions
 
 - One shared household account.
@@ -44,6 +48,12 @@ Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a 
 - Import must never silently mark books as owned, read, borrowed, or wanted.
 - Uncertain duplicate matches require user confirmation.
 - AI must not invent book metadata or age recommendations.
+- The family age range is used as a whole when any part of it is set; family and publisher values are never mixed. Open-ended ranges are allowed. A range is missing only when both effective bounds are empty.
+- Age filtering uses overlap semantics with inclusive bounds and open-ended ranges.
+- Author names are displayed exactly as entered. Normalized names are for matching only; collisions are confirmed by the user, never merged silently.
+- Search ignores diacritics and treats comma-below and cedilla forms of ș and ț as identical, using one backend normalization function.
+- Deleting a book with loan history is rejected unless `confirm_delete_history=true` is supplied; the backend enforces this.
+- The household account is created with a CLI command; there is no registration.
 
 ## Engineering rules
 
@@ -65,7 +75,7 @@ Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a 
 
 Implement one milestone at a time:
 
-1. Foundation and catalogue.
+1. Foundation and catalogue. Includes the loans database model and the loan-derived filters (currently borrowed, ever borrowed, discovery eligibility), but not the loan-management UI or loan endpoints.
 2. Household book management.
 3. Import system.
 4. Mobile ISBN scanner.
@@ -85,3 +95,5 @@ Do not claim a feature is complete merely because its UI exists. Verify its back
 ## Initial task
 
 Start by proposing the repository structure and Milestone 1 implementation plan. Do not generate the entire application in one pass.
+
+The repository structure is defined in `docs/TECHNICAL_SPEC.md` section 2.
