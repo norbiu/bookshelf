@@ -10,6 +10,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=None, extra="ignore")
 
+    # Interactive API docs at /api/docs. Off by default: no unauthenticated pages in production.
+    api_docs_enabled: bool = False
+
     database_url: str = "postgresql+psycopg://bookshelf:bookshelf@localhost:5432/bookshelf"
 
     session_cookie_name: str = "bookshelf_session"

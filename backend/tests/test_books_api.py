@@ -728,6 +728,13 @@ def test_delete_invalid_confirmation_value_rejected(
     assert _count(db, Book) == 1
 
 
-def test_openapi_documents_books(client: TestClient) -> None:
-    paths = client.get("/api/openapi.json").json()["paths"]
+def test_openapi_documents_books() -> None:
+    from app.main import create_app
+
+    paths = create_app().openapi()["paths"]
     assert {"/api/books", "/api/books/{book_id}", "/api/auth/login"} <= set(paths)
+
+
+def test_docs_disabled_by_default(client: TestClient) -> None:
+    assert client.get("/api/docs").status_code == 404
+    assert client.get("/api/openapi.json").status_code == 404
