@@ -34,7 +34,11 @@ On success:
 
 On failure: 401 with a generic Romanian error that does not reveal whether the username exists.
 
-Rate limiting: database-backed, rolling window (see technical spec). Defaults: 5 failed attempts per IP address and 20 per username within 15 minutes. When a limit is exceeded, returns 429 with error code `rate_limited`, a `Retry-After` header (seconds until the limit is no longer exceeded), and a Romanian error. Throttled requests do not check the password and are not counted as failures. Throttling is temporary; there is no permanent account lockout.
+Throttling: database-backed (see technical spec). There is no username lockout and no permanent account lockout.
+
+- **Per IP address:** at most 5 failed attempts within a rolling 15-minute window (configurable). When exceeded, returns 429 with error code `rate_limited`, a `Retry-After` header (seconds until the limit is no longer exceeded), and a Romanian error. These requests do not check the password and are not counted as failures.
+- **Per username:** repeated failures add a progressive delay before the password is checked, up to a configurable maximum. The response is the normal success or 401, only slower. The delay applies to every attempt for that username, including correct ones, so it does not reveal whether the password was right. A correct password is always accepted after at most the maximum delay, so nobody can lock the household out by guessing.
+- A successful login resets the failure counters for that username and for the client IP.
 
 The login endpoint does not require a CSRF token.
 
@@ -173,15 +177,30 @@ Return:
 - GET `/loans/history`
 - GET `/loans/{id}`
 - PATCH `/loans/{id}`
+- POST `/loans/{id}/undo-return`
 
-Support marking a loan returned.
+Support marking a loan returned (PATCH with `returned_at`).
 
-Validation:
+### Validation
+
 - Creating a loan for a book that already has an active loan returns 409 `book_already_borrowed`. The database partial unique index is the final guard against concurrent requests; a violation is mapped to the same error.
 - `due_date` or `returned_at` earlier than `borrowed_at` returns 422 `invalid_loan_dates`. Same-day values are allowed. The same check applies when `borrowed_at` is changed on an existing loan.
-- Setting, changing, or clearing `returned_at` on a loan that is already returned returns 409 `loan_already_returned`.
+- `borrowed_at` later than today in `Europe/Bucharest` returns 422 `borrowed_date_in_future`, on creation and when changed. Today is allowed.
+- `returned_at` later than today in `Europe/Bucharest` returns 422 `returned_date_in_future`. Today is allowed. `due_date` may be in the future.
+- Setting, changing, or clearing `returned_at` through PATCH on a loan that is already returned returns 409 `loan_already_returned`. To reopen a loan, use the undo-return action.
 
-These endpoints belong to Milestone 2. In Milestone 1, loans exist in the database and drive the `currently_borrowed`, `ever_borrowed`, and `discovery` filters only.
+### POST `/loans/{id}/undo-return`
+
+Restores a returned loan to active status by setting `returned_at` back to `null` on the same record. No new loan is created; other fields are unchanged. Requires an authenticated session and CSRF token, like every state-changing request. There is no time limit, and no audit record is written in the initial release. The frontend asks the user for explicit confirmation before calling it; the backend does not require a confirmation parameter.
+
+- Loan not found: 404.
+- Loan is not returned: 409 `loan_not_returned`.
+- The book already has another active loan: 409 `book_already_borrowed`. Nothing changes.
+- Success: 200 with the updated loan.
+
+The check and the update run in one transaction; the partial unique index guards against concurrent requests.
+
+All loan endpoints, including return and undo-return, and their date validation belong to Milestone 2. In Milestone 1, loans exist only as a database model with its integrity constraints, and drive the `currently_borrowed`, `ever_borrowed`, and `discovery` filters.
 
 ## Imports
 
@@ -230,7 +249,7 @@ All errors use one schema:
 { "error": { "code": "string", "message": "string", "details": {} } }
 ```
 
-- `code` is a stable English identifier for the frontend (for example `author_name_collision`, `book_has_active_loan`, `book_has_loan_history`, `invalid_isbn`, `duplicate_isbn`, `invalid_loan_dates`, `loan_already_returned`, `book_already_borrowed`, `rate_limited`).
+- `code` is a stable English identifier for the frontend (for example `author_name_collision`, `book_has_active_loan`, `book_has_loan_history`, `invalid_isbn`, `duplicate_isbn`, `invalid_loan_dates`, `borrowed_date_in_future`, `returned_date_in_future`, `loan_already_returned`, `loan_not_returned`, `book_already_borrowed`, `rate_limited`).
 - `message` is a Romanian, user-facing text.
 - `details` is optional and specific to the code (for example field validation errors or collision candidates).
 
@@ -243,7 +262,7 @@ All errors use one schema:
 - Return 404 for unknown IDs.
 - Return 409 for conflicting operations.
 - Return 422 for invalid input.
-- Return 429 when login rate limiting applies.
+- Return 429 when the per-IP login limit applies.
 - Paginate collection endpoints.
 - Never silently discard invalid imported entries.
 - Use transactions for bulk operations.

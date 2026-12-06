@@ -28,7 +28,7 @@ Before writing code:
 Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a message broker without a demonstrated need.
 
 - Organize the backend by domain (`app/<domain>/{models,schemas,service,router}.py`), not by layer.
-- Sessions and login rate limiting are stored in PostgreSQL.
+- Sessions and login throttling state are stored in PostgreSQL.
 - nginx serves the frontend and proxies `/api`, so the app runs on a single origin.
 
 ## Product decisions
@@ -54,8 +54,8 @@ Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a 
 - Search ignores diacritics and treats comma-below and cedilla forms of ș and ț as identical, using one backend normalization function.
 - ISBNs are accepted as ISBN-10 or ISBN-13, hyphenated or not, in every workflow; they are checksum-validated and normalized to ISBN-13 before matching or storage.
 - A book with an active loan cannot be deleted. A book with past loans is deleted only with `confirm_delete_history=true`; the backend enforces this.
-- Loan due and return dates cannot precede the borrowed date; a loan is returned once; one active loan per book, enforced in the database.
-- Sessions last a fixed 30 days from login. Login throttling is temporary (5 failures per IP, 20 per username, rolling 15 minutes, configurable).
+- Loan due and return dates cannot precede the borrowed date; borrowed and return dates cannot be after today in `Europe/Bucharest`; a loan is returned once, but a mistaken return can be undone on the same record (no time limit, UI confirmation, no audit trail in MVP); one active loan per book, enforced in the database.
+- Sessions last a fixed 30 days from login. Login throttling: 5 failures per IP in a rolling 15 minutes (429), and progressive, capped delays per username instead of a username lockout. A successful login resets the counters. All limits configurable. Known MVP limitation: no global limit across many IP addresses; do not add infrastructure for it.
 - Catalogue sorting by title, date added, or author, with deterministic tie-breakers for stable pagination.
 - The household account is created with a CLI command; there is no registration.
 
@@ -79,8 +79,8 @@ Use a modular monolith. Do not introduce microservices, Kubernetes, Redis, or a 
 
 Implement one milestone at a time:
 
-1. Foundation and catalogue. Includes the loans database model and the loan-derived filters (currently borrowed, ever borrowed, discovery eligibility), but not the loan-management UI or loan endpoints.
-2. Household book management.
+1. Foundation and catalogue. Includes the loans database model, its relationship to books, its database-level integrity constraints, and the loan-derived filters (currently borrowed, ever borrowed, discovery eligibility).
+2. Household book management. Includes loan-management endpoints, return and undo-return actions, loan date validation workflows, and the loan-management UI.
 3. Import system.
 4. Mobile ISBN scanner.
 5. Library integration investigation.

@@ -36,7 +36,7 @@ The backend is organized by domain. Each domain package owns its models, schemas
 ├── backend/
 │   ├── app/
 │   │   ├── core/         config, database, security helpers, errors, pagination, text normalization
-│   │   ├── auth/         household user, sessions, CSRF, login rate limiting, CLI
+│   │   ├── auth/         household user, sessions, CSRF, login throttling, CLI
 │   │   ├── catalogue/    books and authors
 │   │   ├── loans/
 │   │   ├── discovery/
@@ -179,7 +179,7 @@ Requirements:
 - Secure password hashing with Argon2id.
 - Secure HTTP-only session cookies.
 - CSRF protection when cookie authentication is used.
-- Login rate limiting.
+- Login throttling.
 - Server-side validation.
 - File type and size restrictions.
 - Secrets in environment variables.
@@ -202,24 +202,47 @@ Sessions are stored in PostgreSQL (see data model). No Redis.
 
 Each session has its own random CSRF token. Only its hash is stored. The token is returned by login and `/auth/me`, and must be sent in the `X-CSRF-Token` header on state-changing requests. Comparison is constant-time.
 
-### Login rate limiting
+### Login throttling
 
-Rate limiting is database-backed, using the login attempts table. No Redis or in-memory counters, so limits survive restarts.
+Throttling is database-backed, using the login attempts table. No Redis or in-memory counters, so state survives restarts. There is no per-username lockout and no permanent account lockout: a hard username limit would let anyone who knows the username deny the household access.
 
-Limits are counted over a rolling window and are configurable:
+Settings (all configurable):
 
-| Setting | Default |
-|---|---|
-| `LOGIN_MAX_FAILURES_PER_IP` | 5 |
-| `LOGIN_MAX_FAILURES_PER_USERNAME` | 20 |
-| `LOGIN_WINDOW_MINUTES` | 15 |
+| Setting | Default | Meaning |
+|---|---|---|
+| `LOGIN_WINDOW_MINUTES` | 15 | Rolling window for counting failures |
+| `LOGIN_MAX_FAILURES_PER_IP` | 5 | Failures per IP before the IP is refused |
+| `LOGIN_DELAY_FREE_FAILURES` | 3 | Username failures allowed before delays start |
+| `LOGIN_DELAY_BASE_SECONDS` | 1 | First delay once delays start |
+| `LOGIN_DELAY_MAX_SECONDS` | 30 | Maximum delay per attempt |
 
-- Before checking a password, count failed attempts in the last `LOGIN_WINDOW_MINUTES` for the client IP and for the submitted username. If either count has reached its limit, the request is throttled.
-- Throttled requests return 429 with `Retry-After` (seconds until the oldest counted failure leaves the window), do not verify the password, and are not recorded as failures.
-- Throttling is temporary: it ends on its own once enough failures leave the window. There is no permanent account lockout and no manual unlock step.
-- The username limit applies to the submitted username, whether or not it exists, so responses do not reveal valid usernames.
+Counting: a failure counts when it is within the last `LOGIN_WINDOW_MINUTES` and after the most recent successful login for the same key (IP or username). A successful login therefore resets the counters for its username and its client IP, without deleting history.
+
+Each login request is handled in this order:
+
+1. **Per-IP limit.** If the client IP has reached `LOGIN_MAX_FAILURES_PER_IP` counted failures, return 429 with `Retry-After` (seconds until the oldest counted failure leaves the window). The password is not checked and the request is not recorded.
+2. **Per-username progressive delay.** With `n` counted failures for the submitted username:
+
+   ```text
+   delay = 0                                                        if n < LOGIN_DELAY_FREE_FAILURES
+   delay = min(LOGIN_DELAY_BASE_SECONDS * 2^(n - LOGIN_DELAY_FREE_FAILURES),
+               LOGIN_DELAY_MAX_SECONDS)                             otherwise
+   ```
+
+   With the defaults: no delay for the first 3 failures, then 1, 2, 4, 8, 16, and 30 seconds (the maximum) for each further attempt.
+   The server waits for the delay before verifying the password. The wait is asynchronous and holds no database connection or transaction, so other requests are not blocked.
+3. **Verify the password** (Argon2id) and record the attempt (`succeeded` true or false).
+4. Respond with success or a generic 401.
+
+Properties:
+- The delay depends only on earlier failures, not on the current password, so it applies equally to correct and wrong passwords and reveals nothing.
+- A correct password always succeeds after at most `LOGIN_DELAY_MAX_SECONDS`, so a guesser cannot lock out the household.
+- The username delay applies to the submitted username whether or not it exists, so responses do not reveal valid usernames.
+- `LOGIN_DELAY_MAX_SECONDS` must stay below the proxy read timeouts (nginx and the existing reverse proxy), or delayed logins would time out.
 - The client IP is taken from `X-Forwarded-For` only when the request comes from a configured trusted proxy (`TRUSTED_PROXIES`); otherwise the direct peer address is used.
 - Old attempt rows are removed by periodic cleanup.
+
+**Known MVP limitation:** distributed attempts from many IP addresses are not rate-limited globally. Each IP is limited separately, and each attempt against the username is slowed by the progressive delay, but parallel attempts from different addresses are not queued or capped in total. This is accepted for the initial release; no additional infrastructure (Redis, external rate limiter, WAF) is added to address it.
 
 ### Book deletion
 
@@ -227,7 +250,13 @@ A book with an active loan can never be deleted; the request is rejected even wi
 
 ### Loan integrity
 
-Loan rules (one active loan per book, due and return dates not before the borrowed date, return only once) are validated in the loans service and backed by database constraints where practical: a partial unique index for the active loan and check constraints for dates. Database constraint violations are mapped to the same API errors as the application checks.
+Loan rules (one active loan per book, due and return dates not before the borrowed date, borrowed and return dates not in the future, return only once unless undone) are validated in the loans service and backed by database constraints where practical: a partial unique index for the active loan and check constraints for dates. Database constraint violations are mapped to the same API errors as the application checks.
+
+The undo-return action clears `returned_at` on the existing loan after checking, in the same transaction, that the book has no other active loan. It has no time limit and writes no audit record in the initial release. The frontend requires explicit confirmation before calling it.
+
+Milestone split: the loans model, its relationship to books, and the database constraints (partial unique index, date check constraints) are built in Milestone 1. The loans service with its application-level validation, the loan endpoints including return and undo-return, and the loan UI are built in Milestone 2.
+
+"Today" for the borrowed-date and return-date checks is the current date in `Europe/Bucharest`, computed from the timezone-aware current time with Python's `zoneinfo`. It does not depend on the server's or container's own time zone. The API container must include the IANA time zone database (system `tzdata` or the `tzdata` Python package).
 
 ### Sorting
 
@@ -256,7 +285,7 @@ Provide:
 - Backup instructions.
 - Restore instructions.
 
-Use the existing reverse proxy and HTTPS setup. The existing reverse proxy forwards to the nginx service, and must be listed in `TRUSTED_PROXIES` (together with the nginx container) for correct client IPs in rate limiting.
+Use the existing reverse proxy and HTTPS setup. The existing reverse proxy forwards to the nginx service, and must be listed in `TRUSTED_PROXIES` (together with the nginx container) for correct client IPs in login throttling.
 
 ## 11. Optional AI
 
@@ -300,10 +329,10 @@ Backend:
 - ISBN normalization tests: ISBN-10 and ISBN-13, hyphenated and not, lowercase `x`, ISBN-10 to ISBN-13 conversion, invalid checksums, invalid prefixes; the same rules applied in search, creation, editing, and lookup.
 - Text normalization and search tests: diacritics ignored (for example "Povesti" finds "Povești"); comma-below and cedilla forms of ș/Ș and ț/Ț match each other in both directions; author matching, collision detection, and explicit creation of a separate author with an identical name.
 - Sorting tests: each sort key in both directions, books without authors, ties resolved deterministically, and stable pagination across pages.
-- Loan rule tests (database model in Milestone 1): duplicate active loan rejected by the database; due and return dates before the borrowed date rejected.
+- Loan rule tests (database model in Milestone 1): duplicate active loan rejected by the database; due and return dates before the borrowed date rejected. Milestone 2 adds: borrowed or return date after today in `Europe/Bucharest` rejected, including around midnight when UTC and Bucharest dates differ; undo return restores the same loan; undo return rejected when another loan is active or the loan is not returned.
 - Effective age range tests: custom pair used as a unit, open-ended pairs, missing-age definition.
 - Age filter tests: overlap semantics, inclusive bounds, open-ended book ranges, open-ended filter ranges, exclusion of books with missing ranges.
-- Authentication tests: session rotation on login, 30-day expiry not extended by activity, logout invalidation, CSRF enforcement, per-IP and per-username throttling, throttling ending after the rolling window.
+- Authentication tests: session rotation on login, 30-day expiry not extended by activity, logout invalidation, CSRF enforcement, per-IP limit with `Retry-After` ending after the rolling window, progressive per-username delays capped at the maximum, delay applied equally to correct and wrong passwords, correct password accepted despite repeated failures by others, counters reset after a successful login. Tests use an injectable clock and sleep function so they run without real waiting.
 - Book deletion tests: rejection with an active loan even when confirmed, rejection with returned loans unless confirmed, acceptance with `confirm_delete_history=true`, invalid values rejected.
 
 Frontend:

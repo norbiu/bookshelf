@@ -105,20 +105,44 @@ A loan is active when `returned_at` is empty, and returned when `returned_at` is
 
 Keep historical loan records.
 
-Loan rules, enforced both in application validation and in the database:
+Loan rules. Each is validated by the application; the database enforces those it can:
 
 | Rule | Database enforcement |
 |---|---|
 | At most one active loan per book | Partial unique index on `book_id` where `returned_at IS NULL` |
 | `due_date`, when present, is not earlier than `borrowed_at` | Check constraint `due_date IS NULL OR due_date >= borrowed_at` |
 | `returned_at`, when present, is not earlier than `borrowed_at` | Check constraint `returned_at IS NULL OR returned_at >= borrowed_at` |
-| A loan can be returned only once | Application rule: once `returned_at` is set it cannot be changed or cleared |
+| `borrowed_at` is not later than today in `Europe/Bucharest` | Application rule only (a check constraint cannot depend on the current date) |
+| `returned_at`, when present, is not later than today in `Europe/Bucharest` | Application rule only (same reason) |
+| A loan can be returned only once | Application rule: once `returned_at` is set it cannot be changed, set again, or cleared through ordinary edits; only the undo-return action clears it |
 
-Same-day values are allowed (a book returned on the day it was borrowed).
+A returned loan therefore has `borrowed_at <= returned_at <= today`. Same-day values are allowed (a book borrowed today, or returned on the day it was borrowed). `due_date` may be in the future.
 
-Changing `borrowed_at` on an existing loan is validated against its `due_date` and `returned_at` under the same rules.
+"Today" is the current date in the `Europe/Bucharest` time zone, derived from the server's timezone-aware current time, regardless of the server's own time zone setting.
 
-The loans table and loan-derived filters (currently borrowed, ever borrowed, discovery eligibility) are part of Milestone 1. Loan management screens are Milestone 2.
+Changing `borrowed_at` on an existing loan is validated against today's date, its `due_date`, and its `returned_at` under the same rules.
+
+### Undo return
+
+The undo-return action restores a returned loan to active status by setting `returned_at` back to empty on the same loan record. No new loan is created, and `borrowed_at`, `due_date`, and `notes` are unchanged.
+
+- Only a returned loan can be un-returned.
+- It is rejected if the book already has another active loan, because that would create a second active loan. The partial unique index is the final guard against concurrent requests.
+- After an undo, the loan is active again and can be returned again normally.
+- There is no time limit: any returned loan can be reopened by the authenticated household user.
+- No audit trail of undo actions is kept in the initial release.
+- The UI must ask for explicit confirmation before calling undo-return.
+
+### Milestone placement
+
+| Milestone 1 | Milestone 2 |
+|---|---|
+| Loans table, relationship to books | Loan-management endpoints |
+| Database constraints: partial unique index for one active loan; check constraints for due and return dates not before borrowed date | Return and undo-return actions |
+| Loan-derived catalogue filters: currently borrowed, ever borrowed, discovery eligibility | Date validation against today in `Europe/Bucharest` (borrowed and return dates) and the other application-level loan validation |
+| | Loan-management UI |
+
+In Milestone 1, loan rows exist only through tests and fixtures; there is no API or UI to create them.
 
 ## 4. Import batches
 
@@ -310,7 +334,7 @@ There is exactly one household user in normal operation. It is created with a ba
 | token_hash | VARCHAR, required, unique — SHA-256 of the session token |
 | csrf_token_hash | VARCHAR, required — SHA-256 of the CSRF token |
 | created_at | TIMESTAMPTZ |
-| last_seen_at | TIMESTAMPTZ |
+| last_seen_at | TIMESTAMPTZ — informational only; does not affect expiry |
 | expires_at | TIMESTAMPTZ |
 | revoked_at | TIMESTAMPTZ, nullable |
 
@@ -331,7 +355,13 @@ There is exactly one household user in normal operation. It is created with a ba
 | succeeded | BOOLEAN, required |
 | attempted_at | TIMESTAMPTZ, required, indexed |
 
-Used for database-backed login rate limiting over a rolling window (see technical spec). Only real password checks are recorded; requests refused by throttling are not recorded as failures, so throttling ends once older failures leave the window. Rows older than the window may be deleted by periodic cleanup.
+Used for database-backed login throttling (see technical spec):
+- Per IP address: failed attempts in the rolling window since that IP's most recent successful login.
+- Per username: failed attempts in the rolling window since that username's most recent successful login, used to calculate a progressive delay.
+
+A successful login resets both counters by starting the count after it; rows are not deleted to reset, so the attempt history stays available.
+
+Only real password checks are recorded. Requests refused by the per-IP limit are not recorded, so the limit ends once older failures leave the window. Rows older than the window may be deleted by periodic cleanup.
 
 ## 13. Important constraints
 
@@ -341,7 +371,7 @@ Used for database-backed login rate limiting over a rolling window (see technica
 - Within each age pair, minimum must not exceed maximum when both are present.
 - `language`, when present, must be a valid ISO 639-1 code.
 - At most one active loan per book.
-- Loan due and return dates must not be earlier than the borrowed date; a loan can be returned only once (section 3).
+- Loan due and return dates must not be earlier than the borrowed date; the borrowed and return dates must not be later than today in `Europe/Bucharest`; a loan can be returned only once unless the return is undone (section 3).
 - Import entries must belong to an import batch.
 - A book with an active loan cannot be deleted, even with confirmation. The loan must be returned first.
 - A book with only returned loans can be deleted only when the request explicitly confirms deletion of the loan history (see API spec). A confirmed deletion removes the book and its loan records in one transaction.

@@ -43,7 +43,9 @@ Each loan has:
 
 A book is currently borrowed when it has an active loan. A book can have at most one active loan.
 
-Due dates and return dates cannot be earlier than the borrowed date. A loan is returned only once; a returned loan cannot be returned again or reopened.
+Borrowed and return dates cannot be later than today (Romanian time). Due dates and return dates cannot be earlier than the borrowed date. A due date may be in the future.
+
+A loan is returned only once. If a return was recorded by mistake, the user can undo it after confirming: the same loan becomes active again, without creating a new loan. There is no time limit for undoing a return. Undo is refused if the book already has another active loan. No history of undo actions is kept in the initial release.
 
 Historical loans must remain accessible.
 
